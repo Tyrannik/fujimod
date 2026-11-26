@@ -1616,6 +1616,168 @@ pub fn assemble(resolved: &ResolvedConfiguration, inputs: &Inputs<'_>) -> Result
     })
 }
 
+/// Facts of a start from the captured boot ROM instead of a loaded RAM image.
+///
+/// The ROM window (code and its translation table) is read-only and also
+/// answers at physical 0 until the guest writes the remap register; then
+/// physical 0 is DRAM again. The cold-reset controller takes over the reset
+/// gates, power and DRAM controller nodes, and adds the boot-source selector,
+/// whose value follows the `boot-card-strap` contact.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RomStart {
+    pub window: u64,
+    pub window_bytes: usize,
+    /// On-chip SRAM ranges the ROM uses: (base, bytes).
+    pub sram: Vec<(u64, usize)>,
+    pub remap: u64,
+    pub normal_selector: u32,
+    pub card_selector: u32,
+    pub settle_ticks: u64,
+    /// Bus port-selection pages (+0x100) and memory-port access-mask pages
+    /// (+0x104) that the DRAM startup table programs.
+    #[serde(default)]
+    pub bus_bases: Vec<u64>,
+    #[serde(default)]
+    pub memory_port_bases: Vec<u64>,
+    /// Processor windows the ROM writes that the RAM-image start keeps
+    /// read-only: (address, bytes).
+    #[serde(default)]
+    pub writable: Vec<(u64, usize)>,
+    /// DMA windows the ROM's SD loader reaches: (address, physical, bytes).
+    #[serde(default)]
+    pub dma_aliases: Vec<(u64, u64, usize)>,
+}
+
+/// Name of the boot-source contact a ROM start adds.
+pub const BOOT_CARD_STRAP: &str = "boot-card-strap";
+
+fn carve(peripherals: Vec<factory::Peripheral>, base: u64, size: u64) -> Vec<factory::Peripheral> {
+    let end = base + size;
+    let mut kept = Vec::new();
+    for p in peripherals {
+        let p_end = p.physical + p.size as u64;
+        if p.physical >= end || p_end <= base {
+            kept.push(p);
+            continue;
+        }
+        for (start, stop) in [(p.physical, base.min(p_end)), (end.max(p.physical), p_end)] {
+            if start < stop {
+                kept.push(factory::Peripheral {
+                    core: p.core,
+                    address: p.address + (start - p.physical),
+                    physical: start,
+                    size: (stop - start) as usize,
+                });
+            }
+        }
+    }
+    kept
+}
+
+/// Rewire an assembled board to start every core in the boot ROM.
+pub fn rom_start(assembly: &mut Assembly, rom: &RomStart) -> Result<(), String> {
+    let execution = &mut assembly.execution;
+    let cores = execution.processors.len();
+    let low = rom.window_bytes;
+    if low == 0 || low % 0x1000 != 0 || rom.window % 0x1000 != 0 {
+        return Err("ROM window must be whole 4 KiB pages".into());
+    }
+    let mut regions = vec![(rom.window, low, 5)];
+    regions.extend(rom.sram.iter().map(|&(base, bytes)| (base, bytes, 7)));
+    for &(base, bytes, permissions) in &regions {
+        execution.ram.push(factory::Ram { base, size: bytes });
+        execution.peripherals = carve(std::mem::take(&mut execution.peripherals), base, bytes as u64);
+        for core in 0..cores {
+            execution.mappings.push(factory::MemoryMap {
+                core,
+                address: base,
+                physical: base,
+                size: bytes,
+                permissions,
+            });
+        }
+    }
+    let mut initial = Vec::new();
+    let mut remapped = Vec::new();
+    for core in 0..cores {
+        let dram = execution
+            .mappings
+            .iter_mut()
+            .find(|m| m.core == core && m.address == 0 && m.physical == 0)
+            .ok_or("ROM start needs DRAM mapped at 0 on every core")?;
+        if dram.size <= low {
+            return Err("DRAM at 0 is smaller than the ROM window".into());
+        }
+        let permissions = dram.permissions;
+        dram.address = low as u64;
+        dram.physical = low as u64;
+        dram.size -= low;
+        let alias = factory::MemoryMap { core, address: 0, physical: rom.window, size: low, permissions: 5 };
+        execution.mappings.push(alias.clone());
+        initial.push(alias);
+        remapped.push(factory::MemoryMap { core, address: 0, physical: 0, size: low, permissions });
+    }
+    for &(address, bytes) in &rom.writable {
+        let mut found = false;
+        for map in execution.mappings.iter_mut().filter(|m| m.address == address && m.size == bytes) {
+            map.permissions |= 2;
+            found = true;
+        }
+        if !found {
+            return Err(format!("no processor window {address:#x}+{bytes:#x} to make writable"));
+        }
+    }
+    for &(address, physical, size) in &rom.dma_aliases {
+        execution.dma_mappings.push(fujimod_emulator::board::memory::BusMapping {
+            address,
+            physical,
+            size,
+            permissions: 3,
+        });
+    }
+    let decoder = execution.decoders.len();
+    execution.decoders.push(fujimod_emulator::board::decoder::Decoder {
+        initial: 0,
+        choices: vec![
+            fujimod_emulator::board::decoder::Choice { processors: initial, dma: vec![] },
+            fujimod_emulator::board::decoder::Choice { processors: remapped, dma: vec![] },
+        ],
+    });
+    let nodes = assembly.devices["nodes"].as_array_mut().ok_or("device graph has no nodes")?;
+    let mut take = |kind: &str| -> Result<Value, String> {
+        let index = nodes
+            .iter()
+            .position(|n| n["model"]["kind"] == kind)
+            .ok_or(format!("ROM start needs the {kind} node"))?;
+        Ok(nodes.remove(index)["model"].clone())
+    };
+    let gates = take("reset-gates")?;
+    let power = take("power")?;
+    let dram = take("dram")?;
+    let boot = json!({ "name": "boot", "model": {
+        "kind": "boot",
+        "options": {
+            "selector_base": gates["base"], "clock_base": power["base"], "ddr_base": dram["base"],
+            "remap_base": rom.remap, "bus_bases": rom.bus_bases,
+            "memory_port_bases": rom.memory_port_bases, "decoder": decoder,
+            "normal_selector": rom.normal_selector, "card_selector": rom.card_selector,
+            "settle_ticks": rom.settle_ticks, "refresh_level": dram["refresh_level"],
+        },
+        "keys": [BOOT_CARD_STRAP],
+    }});
+    for node in nodes.iter_mut().filter(|n| n["model"]["kind"] == "sd") {
+        let banks = node["model"]["options"]["ram_banks"]
+            .as_array_mut()
+            .ok_or("SD node has no DMA banks")?;
+        banks.extend(rom.dma_aliases.iter().map(|&(address, _, size)| json!([address, size])));
+    }
+    // The reset gates precede the SD slot that takes their reset lines.
+    let first_sd = nodes.iter().position(|n| n["model"]["kind"] == "sd").unwrap_or(nodes.len());
+    nodes.insert(first_sd, boot);
+    Ok(())
+}
+
 /// The assembled graphs of a bundled run configuration as JSON, for language
 /// bindings: `execution` in the shape `factory::Graph` accepts, `devices`,
 /// the flash asset name and the USB VBUS pin. `registers` holds each
@@ -1919,6 +2081,84 @@ mod tests {
                 .iter()
                 .all(|p| p.address == 0xf000_0000 && p.size == 0x1000_0000)
         );
+    }
+
+    /// A ROM program reads the boot source and the low alias, remaps and
+    /// jumps to DRAM at 0; the contact decides the boot source.
+    #[test]
+    fn a_rom_start_shows_the_rom_low_until_remap_and_follows_the_card_strap() {
+        const ROM: u64 = 0xfff0_0000;
+        const SRAM: u64 = 0xfff0_d000;
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let rom_program = words(&[
+            0xe30a_1000, // movw r1, #0xa000
+            0xe34f_1ff0, // movt r1, #0xfff0 (boot source)
+            0xe591_0000, // ldr r0, [r1]
+            0xe30d_2000, // movw r2, #0xd000
+            0xe34f_2ff0, // movt r2, #0xfff0 (SRAM)
+            0xe582_0000, // str r0, [r2]
+            0xe3a0_4000, // mov r4, #0
+            0xe594_5000, // ldr r5, [r4] (low alias)
+            0xe582_5004, // str r5, [r2, #4]
+            0xe3a0_14ff, // mov r1, #0xff000000 (remap)
+            0xe3a0_0001, // mov r0, #1
+            0xe581_0000, // str r0, [r1]
+            0xe1a0_f004, // mov pc, r4
+        ]);
+        let idle = words(&[0xe320_f003, 0xeaff_fffd]); // 1: wfi; b 1b
+        let dram_program = words(&[
+            0xe301_0234, // movw r0, #0x1234
+            0xe582_0008, // str r0, [r2, #8]
+            0xe320_f003, // 1: wfi
+            0xeaff_fffd, // b 1b
+        ]);
+        let rom = RomStart {
+            window: ROM,
+            window_bytes: 0x8000,
+            sram: vec![(SRAM, 0x1000)],
+            remap: 0xff00_0000,
+            normal_selector: 0x18,
+            card_selector: 0,
+            settle_ticks: 10,
+            bus_bases: vec![],
+            memory_port_bases: vec![],
+            writable: vec![(0x4000_0000, 1 << 30)],
+            dma_aliases: vec![(0x4000_0000, 0, 1 << 30)],
+        };
+        for (strap, selector) in [(false, 0x18), (true, 0)] {
+            let resolved = ResolvedConfiguration::bundled("gfx50r-311").unwrap();
+            let starts: Vec<ProcessorStart> = [("core0", ROM), ("core1", ROM + 0x100)]
+                .map(|(id, pc)| ProcessorStart {
+                    processor_id: id.into(),
+                    released: true,
+                    parked_until_sgi: false,
+                    registers: vec![(Register::Pc, pc), (Register::Pstate, 0x1d3)],
+                })
+                .into();
+            let inputs = Inputs { starts: &starts, sub_cpu_registers: &[], assets: &BTreeMap::new(), sensor_image: None };
+            let mut assembly = assemble(&resolved, &inputs).unwrap();
+            rom_start(&mut assembly, &rom).unwrap();
+            for kind in ["reset-gates", "power", "dram"] {
+                assert!(!assembly.devices["nodes"].as_array().unwrap().iter().any(|n| n["model"]["kind"] == kind));
+            }
+            let spec: Spec = serde_json::from_value(assembly.devices).unwrap();
+            let flash = BTreeMap::from([(assembly.flash_asset.to_string(), vec![0xff; 0x1000])]);
+            let mut built = build(assembly.execution, spec, &flash, Mode::Strict, fujimod_catalog_configuration::RunEngine::Unicorn).unwrap();
+            let (_, level, _) = built.inputs.iter().find(|(name, ..)| name == BOOT_CARD_STRAP).unwrap();
+            level.drive(strap);
+            built.board.write_memory(0, ROM, &rom_program).unwrap();
+            built.board.write_memory(0, ROM + 0x100, &idle).unwrap();
+            built.board.write_physical(0, &dram_program).unwrap();
+            built.board.run_until(200, 1).unwrap();
+            let failure = built.board.state()["failure"].clone();
+            assert!(failure.is_null(), "{failure}");
+            let mut seen = [0; 12];
+            built.board.inspect_backing(SRAM, &mut seen).unwrap();
+            let word = |i: usize| u32::from_le_bytes(seen[4 * i..4 * i + 4].try_into().unwrap());
+            assert_eq!(word(0), selector, "boot source with the strap {strap}");
+            assert_eq!(word(1), 0xe30a_1000, "physical 0 shows the ROM before the remap");
+            assert_eq!(word(2), 0x1234, "physical 0 is DRAM after the remap");
+        }
     }
 
     #[test]

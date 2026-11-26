@@ -53,6 +53,12 @@ enum Plan {
         sub_cpu_registers: Vec<(u8, u8)>,
         #[serde(default)]
         assets: BTreeMap<String, PathBuf>,
+        /// Start every core in the captured boot ROM (an image in `images`).
+        #[serde(default)]
+        rom_start: Option<xpp::RomStart>,
+        /// Hold the boot-source contact at reset, as the body's SD start chord does.
+        #[serde(default)]
+        boot_card_strap: bool,
     },
 }
 
@@ -296,7 +302,7 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
             };
             Board::Xp4(Box::new(board))
         }
-        ("xpp", Plan::Xpp { registers, sub_cpu_registers, assets }) => {
+        ("xpp", Plan::Xpp { registers, sub_cpu_registers, assets, rom_start, boot_card_strap }) => {
             if registers.len() != body.soc.processors.len() {
                 return Err("X-Processor Pro startup plan core count differs from the selected SoC".into());
             }
@@ -304,9 +310,14 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
                 ProcessorStart { processor_id: processor.id.clone(), released: true, parked_until_sgi: false, registers }
             }).collect::<Vec<_>>();
             let mut assets = named(directory, assets)?;
-            let assembly = xpp::assemble(resolved, &xpp::Inputs {
+            let mut assembly = xpp::assemble(resolved, &xpp::Inputs {
                 starts: &starts, sub_cpu_registers: &sub_cpu_registers, assets: &assets, sensor_image: None,
             })?;
+            match &rom_start {
+                Some(rom) => xpp::rom_start(&mut assembly, rom)?,
+                None if boot_card_strap => return Err("boot_card_strap needs rom_start".into()),
+                None => {}
+            }
             assets.insert(assembly.flash_asset.into(), flash.ok_or("X-Processor Pro requires flash backing")?);
             let mut devices = assembly.devices;
             let mut files = files.into_iter().collect::<Vec<_>>();
@@ -334,6 +345,12 @@ pub fn open(resolved: &ResolvedConfiguration, startup: Startup) -> Result<Starte
             if let Some(medium) = card_image {
                 let slot = board.contacts.keys().next().cloned().ok_or("board has no modeled SD card slot")?;
                 board.install_card_files(&slot, Some(medium), &files)?;
+            }
+            if boot_card_strap {
+                match board.resources.wires.get(xpp::BOOT_CARD_STRAP) {
+                    Some(fujimod_emulator_exr2_resources::Wire::LogicLevel(level)) => level.drive(true),
+                    _ => return Err("ROM start has no boot-source contact".into()),
+                }
             }
             Board::Xpp(Box::new(board))
         }
@@ -363,7 +380,8 @@ fn install_card_files(
         return Ok(());
     }
     let host = devices["nodes"].as_array_mut().into_iter().flatten()
-        .find(|node| node["kind"] == "sd")
+        .find(|node| node["model"]["kind"] == "sd")
+        .map(|node| &mut node["model"])
         .ok_or("X-Processor Pro startup has no modeled SD card host")?;
     let mut entries = BTreeMap::new();
     for (index, (name, bytes)) in files.into_iter().enumerate() {
