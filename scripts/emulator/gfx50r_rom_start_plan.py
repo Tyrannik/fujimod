@@ -16,8 +16,13 @@ Writes ``flash.bin``, ``rom.bin`` and two plans:
 - ``plan-flash.json``: the boot source reads 0x18 (serial flash), as measured
   on a stock start; the ROM jumps to 0xf0000010, which this model does not
   execute yet (the flash aperture is not executable memory);
-- ``plan-card.json``: the boot-source contact is held, as the Fn1 plus rear
-  command dial chord does, so the source reads 0 (SD card slot 1). Pass the
+- ``plan-card.json``: the boot-source contact is held, so the source reads 0
+  (SD card slot 1). On the camera this is the Fn1 plus rear command dial chord
+  held while the battery goes in (power switch off): the lamp lights from the
+  ffsys.bin pairs at once, and the card's program runs about a second after
+  the switch is turned on. The same chord held only at switch-on is read by
+  the stock firmware instead, which starts slowly (about 30 s) and never
+  reaches the ROM's card loader. Run start here is battery insertion. Pass the
   card with ``--card-file ffsys.bin=PATH --card-file ffboot.bin=PATH``; the
   ROM applies the ffsys.bin register pairs and DRAM tables, reads ffboot.bin to
   0x40000000, remaps and jumps to 0. A missing file takes the ROM's failure
