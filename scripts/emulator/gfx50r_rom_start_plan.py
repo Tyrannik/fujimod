@@ -30,6 +30,28 @@ Writes ``flash.bin``, ``rom.bin`` and two plans:
   0x40000000, remaps and jumps to 0. A missing file takes the ROM's failure
   path, which releases the power hold.
 
+- ``plan-card-switch-off.json``: the same card start with the power switch
+  off while the card loads. The loaded firmware reads the power-on cause from
+  the sub-CPU (register 0x60): 0x10, measured on a switch-on start, selects the
+  full startup; 0x40 selects boot reason 1, the reduced start that ends in
+  power-off (table 0x104e8dc row 2). That 0x40 is the battery-insertion cause
+  is inferred from the camera, which powers the card firmware down in this
+  case; the run stays dark and never draws a screen.
+
+Card timing: the ROM reads ffboot.bin one 512-byte block per command. The
+camera loads the 48 MB startup ffboot.bin in 20-40 s (owner runs, 2026-10-29
+and 2026-11-27); SD_TRANSFER_TICKS puts the emulated load at about 30 s. The
+SoC profile's own SD timing is an assumption shared with the X-T20 and is left
+unchanged outside these plans.
+
+Not modeled: the serial-flash start (plan-flash.json stops where the ROM jumps
+to 0xf0000010, because the flash aperture is a device, not executable memory),
+and SD slot 2.
+
+Confirmed on the camera with these card starts (owner, 2026-11-27): EXIF
+Software "SD-boot Camera", the lens metadata patch (lens name in the photo's
+EXIF), and 1080p video at 43.1 Mbps from the bitrate patch.
+
 Then: ``fujimod-emulator boot --configuration gfx50r-311 --update GXUP0002.DAT
 --application-plan OUTDIR/plan-card.json --card-file ffsys.bin=... --card-file
 ffboot.bin=... --seconds 25 --screenshot lcd.png``.
@@ -60,6 +82,11 @@ BUS_PAGES = [0xFF242000 + 0x1000 * n for n in range(7)]
 # The ROM writes ffboot.bin through the uncached DRAM view at 0x40000000.
 DRAM_VIEW = (0x40000000, 1 << 30)
 DRAM_SETTLE_TICKS = 1000
+# 54 MHz board ticks per SD host event during ROM starts (see the module notes).
+SD_TRANSFER_TICKS = 16300
+POWER_ON_CAUSE = 0x60
+SWITCH_ON_CAUSE = 0x10
+BATTERY_INSERTION_CAUSE = 0x40
 # SVC mode, A, I and F masked: the Cortex-A7 reset state.
 RESET_PSTATE = 0x1D3
 
@@ -75,7 +102,12 @@ def build(update: bytes, rom: bytes, out: Path) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "flash.bin").write_bytes(flash)
     (out / "rom.bin").write_bytes(window)
-    for name, strap in (("flash", False), ("card", True)):
+    starts = (
+        ("flash", False, SWITCH_ON_CAUSE),
+        ("card", True, SWITCH_ON_CAUSE),
+        ("card-switch-off", True, BATTERY_INSERTION_CAUSE),
+    )
+    for name, strap, cause in starts:
         plan = {
             "configuration_id": "gfx50r-311",
             "flash": "flash.bin",
@@ -100,7 +132,9 @@ def build(update: bytes, rom: bytes, out: Path) -> None:
                     "bus_bases": BUS_PAGES,
                     "writable": [list(DRAM_VIEW)],
                     "dma_aliases": [[DRAM_VIEW[0], 0, DRAM_VIEW[1]]],
+                    "sd_transfer_ticks": SD_TRANSFER_TICKS,
                 },
+                "sub_cpu_registers": [[POWER_ON_CAUSE, cause]],
                 "boot_card_strap": strap,
             },
         }

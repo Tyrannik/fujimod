@@ -1647,6 +1647,10 @@ pub struct RomStart {
     /// DMA windows the ROM's SD loader reaches: (address, physical, bytes).
     #[serde(default)]
     pub dma_aliases: Vec<(u64, u64, usize)>,
+    /// SD host event time for this start, replacing the SoC profile's
+    /// assumed value; calibrated to the camera's measured card load time.
+    #[serde(default)]
+    pub sd_transfer_ticks: Option<u64>,
 }
 
 /// Name of the boot-source contact a ROM start adds.
@@ -1771,6 +1775,9 @@ pub fn rom_start(assembly: &mut Assembly, rom: &RomStart) -> Result<(), String> 
             .as_array_mut()
             .ok_or("SD node has no DMA banks")?;
         banks.extend(rom.dma_aliases.iter().map(|&(address, _, size)| json!([address, size])));
+        if let Some(ticks) = rom.sd_transfer_ticks {
+            node["model"]["options"]["transfer_ticks"] = json!(ticks);
+        }
     }
     // The reset gates precede the SD slot that takes their reset lines.
     let first_sd = nodes.iter().position(|n| n["model"]["kind"] == "sd").unwrap_or(nodes.len());
@@ -2124,6 +2131,7 @@ mod tests {
             memory_port_bases: vec![],
             writable: vec![(0x4000_0000, 1 << 30)],
             dma_aliases: vec![(0x4000_0000, 0, 1 << 30)],
+            sd_transfer_ticks: None,
         };
         for (strap, selector) in [(false, 0x18), (true, 0)] {
             let resolved = ResolvedConfiguration::bundled("gfx50r-311").unwrap();
